@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Oto Haber AI
  * Description: RSS kaynaklarından otomatik haber çeker, Claude ile editöryel kurallara göre yeniden yazar ve yayınlar. Tema bağımsız çalışır, hangi tema aktif olursa olsun devam eder.
- * Version: 1.0.70
+ * Version: 1.0.71
  * Author: Veng Haber
  */
 
@@ -1970,7 +1970,7 @@ function veng_oh_settings_page() {
 	$admin_stats = veng_oh_stats_cache_get( 'veng_oh_admin_stats' );
 	$auto_post_count = $admin_stats ? $admin_stats['auto_post_count'] : null;
 	$unmarked_by_author = $admin_stats ? $admin_stats['unmarked_by_author'] : array();
-	$repair_count       = $admin_stats ? (int) ( $admin_stats['repair_count'] ?? 0 ) : null;
+	$repair_count       = ( $admin_stats && isset( $admin_stats['repair_count'] ) ) ? (int) $admin_stats['repair_count'] : null;
 	$repair_stats       = get_option( 'veng_oh_repair_stats', array() );
 	$dc            = $daily_count;
 	$source_counts = $dc['sources'] ?? array();
@@ -2212,9 +2212,8 @@ function veng_oh_settings_page() {
 						<div class="vo-btns">
 							<button type="submit" name="veng_oh_save_settings" class="vo-btn pri">Ayarları kaydet</button>
 							<button type="submit" name="veng_oh_run_now" class="vo-btn sec">Şimdi çalıştır</button>
-							<?php if ( null === $repair_count || $repair_count > 0 || ! empty( $repair_stats['done'] ) ) : ?>
-								<button type="submit" name="veng_oh_repair_start" class="vo-btn gho" onclick="return confirm('<?php echo esc_js( VENG_OH_REPAIR_SINCE ); ?> tarihinden beri ham özetle taslakta kalan haberler Claude ile yeniden yazılıp yayınlanacak. Kredi harcar. Başlatılsın mı?');">Taslak haberleri yeniden yaz<?php echo null === $repair_count ? '' : ' (' . (int) $repair_count . ')'; ?></button>
-							<?php endif; ?>
+															<button type="submit" name="veng_oh_repair_start" class="vo-btn gho" onclick="return confirm('<?php echo esc_js( VENG_OH_REPAIR_SINCE ); ?> tarihinden beri ham özetle taslakta kalan haberler Claude ile yeniden yazılıp yayınlanacak. Kredi harcar. Başlatılsın mı?');">Taslak haberleri yeniden yaz<?php echo null === $repair_count ? '' : ' (' . (int) $repair_count . ')'; ?></button>
+							
 							<button type="submit" name="veng_oh_reset_daily_count" class="vo-btn gho" onclick="return confirm('Bugünkü sayaç (toplam + Kürt/Dünya/Diğer dağılımı) sıfırlanacak. Yazı silinmez, sadece sayaç. Emin misin?');">Sayacı sıfırla</button>
 							<?php $sputnik = veng_oh_stats_cache_get( 'veng_oh_sputnik_count' ); ?>
 							<?php if ( $sputnik && $sputnik['count'] > 0 ) : ?>
