@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Oto Haber AI
  * Description: RSS kaynaklarından otomatik haber çeker, Claude ile editöryel kurallara göre yeniden yazar ve yayınlar. Tema bağımsız çalışır, hangi tema aktif olursa olsun devam eder.
- * Version: 1.0.69
+ * Version: 1.0.70
  * Author: Veng Haber
  */
 
@@ -934,6 +934,9 @@ function veng_oh_import_story( $story ) {
 	}
 	update_post_meta( $post_id, '_veng_source_name', $sources_label );
 	veng_oh_mark_duplicates( $dups );
+	if ( $draft ) {
+		update_post_meta( $post_id, '_veng_rewritten', 1 );
+	}
 
 	$image = '';
 	foreach ( $story as $c ) {
@@ -998,6 +1001,112 @@ function veng_oh_maybe_schedule_terms_cleanup() {
 	}
 }
 add_action( 'init', 'veng_oh_maybe_schedule_terms_cleanup' );
+
+/**
+ * API kredisi/anahtarı bitince yeniden yazma başarısız olur ve haber ham özetle TASLAK kalır.
+ * Bu araç o taslakları (kaynak linki olan, belirli tarihten sonra, daha önce yeniden yazılmamış)
+ * Claude ile yeniden yazıp yayınlar. Arka planda (wp-cron) tur başına 3 haber; her yazı en fazla
+ * 2 kez denenir; API hatasında durur (boş yere kredi/zaman harcamasın).
+ */
+define( 'VENG_OH_REPAIR_SINCE', '2026-11-24 00:00:00' );
+
+function veng_oh_repair_candidates_sql( $limit, $count_only = false ) {
+	global $wpdb;
+	$select = $count_only ? 'COUNT(DISTINCT p.ID)' : 'DISTINCT p.ID';
+	$sql    = "SELECT {$select} FROM {$wpdb->posts} p
+		INNER JOIN {$wpdb->postmeta} m ON m.post_id = p.ID AND m.meta_key = '_veng_source_url'
+		LEFT JOIN {$wpdb->postmeta} r ON r.post_id = p.ID AND r.meta_key = '_veng_rewritten'
+		LEFT JOIN {$wpdb->postmeta} t ON t.post_id = p.ID AND t.meta_key = '_veng_repair_tries'
+		WHERE p.post_type = 'post' AND p.post_status IN ('draft','pending') AND p.post_date >= %s
+		AND r.post_id IS NULL AND ( t.meta_value IS NULL OR CAST(t.meta_value AS UNSIGNED) < 2 )";
+	if ( $count_only ) {
+		return $wpdb->prepare( $sql, VENG_OH_REPAIR_SINCE );
+	}
+	return $wpdb->prepare( $sql . ' ORDER BY p.ID ASC LIMIT %d', VENG_OH_REPAIR_SINCE, $limit );
+}
+
+function veng_oh_repair_count() {
+	global $wpdb;
+	return (int) $wpdb->get_var( veng_oh_repair_candidates_sql( 0, true ) );
+}
+
+function veng_oh_repair_one( $post_id ) {
+	$post   = get_post( $post_id );
+	$link   = get_post_meta( $post_id, '_veng_source_url', true );
+	$source = (string) get_post_meta( $post_id, '_veng_source_name', true );
+	if ( ! $post || ! $link ) {
+		return false;
+	}
+	$og      = veng_oh_fetch_og_meta( $link );
+	$summary = $og['summary'] ? $og['summary'] : (string) $post->post_excerpt;
+	$draft   = veng_oh_editorial_rewrite( array( 'title' => $post->post_title, 'summary' => $summary, 'link' => $link, 'image' => '' ), $source );
+	if ( ! $draft ) {
+		return false;
+	}
+	$title   = veng_oh_fix_terminology( $draft['title'] );
+	$excerpt = mb_substr( veng_oh_fix_terminology( $draft['summary'] ? $draft['summary'] : $summary ), 0, 300 );
+	$body    = veng_oh_fix_terminology( $draft['content_html'] );
+	$res     = wp_update_post( array(
+		'ID'           => $post_id,
+		'post_title'   => wp_strip_all_tags( $title ),
+		'post_excerpt' => wp_strip_all_tags( $excerpt ),
+		'post_content' => $body . "\n" . '<p><em>Güncel Haber Kaynak: ' . esc_html( $source ) . '</em></p>',
+		'post_status'  => get_option( 'veng_oh_auto_publish', '1' ) === '1' ? 'publish' : 'draft',
+	), true );
+	if ( is_wp_error( $res ) ) {
+		return false;
+	}
+	update_post_meta( $post_id, '_veng_rewritten', 1 );
+	return true;
+}
+
+function veng_oh_run_repair() {
+	if ( get_transient( 'veng_oh_repair_running' ) ) {
+		return;
+	}
+	set_transient( 'veng_oh_repair_running', 1, 5 * MINUTE_IN_SECONDS );
+	try {
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 0 );
+		}
+		$stats = get_option( 'veng_oh_repair_stats', array( 'done' => 0, 'failed' => 0, 'note' => '' ) );
+		if ( ! veng_oh_claude_available() ) {
+			$stats['note'] = 'API anahtarı yok.';
+			update_option( 'veng_oh_repair_stats', $stats, false );
+			return;
+		}
+		if ( veng_oh_budget_exceeded() ) {
+			$stats['note'] = 'Aylık bütçe dolu, durdu.';
+			update_option( 'veng_oh_repair_stats', $stats, false );
+			return;
+		}
+		// Eski (bayat) API hatası kaydı yanlışlıkla durdurmasın; yeni hata olursa çağrı yeniden yazar.
+		delete_option( 'veng_oh_last_api_error' );
+		$stop = false;
+		foreach ( $GLOBALS['wpdb']->get_col( veng_oh_repair_candidates_sql( 3 ) ) as $id ) {
+			update_post_meta( $id, '_veng_repair_tries', (int) get_post_meta( $id, '_veng_repair_tries', true ) + 1 );
+			if ( veng_oh_repair_one( (int) $id ) ) {
+				$stats['done']++;
+				$stats['note'] = '';
+			} else {
+				$stats['failed']++;
+				if ( get_option( 'veng_oh_last_api_error' ) ) {
+					$stats['note'] = 'API hatası, durdu: ' . mb_substr( (string) ( get_option( 'veng_oh_last_api_error' )['reason'] ?? '' ), 0, 120 );
+					$stop = true;
+					break;
+				}
+			}
+		}
+		update_option( 'veng_oh_repair_stats', $stats, false );
+		delete_transient( 'veng_oh_admin_stats' );
+		if ( ! $stop && veng_oh_repair_count() > 0 ) {
+			wp_schedule_single_event( time() + 20, 'veng_oh_repair_event' );
+		}
+	} finally {
+		delete_transient( 'veng_oh_repair_running' );
+	}
+}
+add_action( 'veng_oh_repair_event', 'veng_oh_run_repair' );
 
 /** Feed'deki görsel URL'ini indirip kapak görseli olarak ayarlar; başarısız olursa sessizce geçilir. */
 /** .jfif WP'nin varsayılan izinli mime listesinde yok — media_sideload_image() bu yüzden reddediyordu. */
@@ -1795,6 +1904,7 @@ function veng_oh_compute_admin_stats() {
 	return array(
 		'auto_post_count'    => $auto_post_count,
 		'unmarked_by_author' => $unmarked_by_author,
+		'repair_count'       => veng_oh_repair_count(),
 	);
 }
 
@@ -1826,6 +1936,19 @@ function veng_oh_settings_page() {
 		echo '<div class="notice notice-success"><p>Tarama arka planda başlatıldı. 30-60 saniye sonra bu sayfayı yenile, "Son Çalışma" kısmında sonucu görürsün.</p></div>';
 	}
 
+	if ( isset( $_POST['veng_oh_repair_start'] ) && check_admin_referer( 'veng_oh_settings' ) ) {
+		// Eski denemeleri sıfırla ki bu butona basınca hepsi yeniden denensin.
+		global $wpdb;
+		$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key = '_veng_repair_tries'" );
+		delete_option( 'veng_oh_repair_stats' );
+		delete_transient( 'veng_oh_repair_running' );
+		wp_schedule_single_event( time(), 'veng_oh_repair_event' );
+		if ( function_exists( 'spawn_cron' ) ) {
+			spawn_cron();
+		}
+		echo '<div class="notice notice-success"><p>Taslak haberlerin yeniden yazımı arka planda başladı (her 20 saniyede 3 haber). Sayfayı birkaç dakika sonra yenile.</p></div>';
+	}
+
 	if ( isset( $_POST['veng_oh_reset_daily_count'] ) && check_admin_referer( 'veng_oh_settings' ) ) {
 		delete_option( 'veng_oh_daily_count' );
 		echo '<div class="notice notice-success"><p>Günlük sayaç (toplam + bölge dağılımı) sıfırlandı. Bu sadece sayacı sıfırlar, yazı silmez.</p></div>';
@@ -1847,6 +1970,8 @@ function veng_oh_settings_page() {
 	$admin_stats = veng_oh_stats_cache_get( 'veng_oh_admin_stats' );
 	$auto_post_count = $admin_stats ? $admin_stats['auto_post_count'] : null;
 	$unmarked_by_author = $admin_stats ? $admin_stats['unmarked_by_author'] : array();
+	$repair_count       = $admin_stats ? (int) ( $admin_stats['repair_count'] ?? 0 ) : null;
+	$repair_stats       = get_option( 'veng_oh_repair_stats', array() );
 	$dc            = $daily_count;
 	$source_counts = $dc['sources'] ?? array();
 	$cand_by_src   = array();
@@ -2087,12 +2212,18 @@ function veng_oh_settings_page() {
 						<div class="vo-btns">
 							<button type="submit" name="veng_oh_save_settings" class="vo-btn pri">Ayarları kaydet</button>
 							<button type="submit" name="veng_oh_run_now" class="vo-btn sec">Şimdi çalıştır</button>
+							<?php if ( null === $repair_count || $repair_count > 0 || ! empty( $repair_stats['done'] ) ) : ?>
+								<button type="submit" name="veng_oh_repair_start" class="vo-btn gho" onclick="return confirm('<?php echo esc_js( VENG_OH_REPAIR_SINCE ); ?> tarihinden beri ham özetle taslakta kalan haberler Claude ile yeniden yazılıp yayınlanacak. Kredi harcar. Başlatılsın mı?');">Taslak haberleri yeniden yaz<?php echo null === $repair_count ? '' : ' (' . (int) $repair_count . ')'; ?></button>
+							<?php endif; ?>
 							<button type="submit" name="veng_oh_reset_daily_count" class="vo-btn gho" onclick="return confirm('Bugünkü sayaç (toplam + Kürt/Dünya/Diğer dağılımı) sıfırlanacak. Yazı silinmez, sadece sayaç. Emin misin?');">Sayacı sıfırla</button>
 							<?php $sputnik = veng_oh_stats_cache_get( 'veng_oh_sputnik_count' ); ?>
 							<?php if ( $sputnik && $sputnik['count'] > 0 ) : ?>
 								<button type="submit" name="veng_oh_delete_sputnik_posts" class="vo-btn gho" onclick="return confirm('<?php echo esc_js( number_format_i18n( $sputnik['count'] ) ); ?> Sputnik kaynaklı haber çöpe taşınacak (kalıcı silinmez, Çöp Kutusu\'ndan geri alınabilir). Emin misin?' );">Sputnik çöpe (<?php echo esc_html( number_format_i18n( $sputnik['count'] ) ); ?>)</button>
 							<?php endif; ?>
 						</div>
+						<?php if ( ! empty( $repair_stats ) && ( ! empty( $repair_stats['done'] ) || ! empty( $repair_stats['failed'] ) || ! empty( $repair_stats['note'] ) ) ) : ?>
+							<p class="vo-hint">Yeniden yazım: <b><?php echo (int) ( $repair_stats['done'] ?? 0 ); ?></b> tamamlandı, <b><?php echo (int) ( $repair_stats['failed'] ?? 0 ); ?></b> başarısız<?php echo ! empty( $repair_stats['note'] ) ? ' — ' . esc_html( $repair_stats['note'] ) : ''; ?>.</p>
+						<?php endif; ?>
 					</form>
 				</section>
 
