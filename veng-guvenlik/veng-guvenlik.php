@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Veng Güvenlik
  * Description: Bot/tarama trafiğini kaydeder ve izler (404 patlamaları, kaba kuvvet girişleri), aşırı istek yapan IP'leri otomatik geçici engeller, panelde en çok istek yapan IP/adres/bot tablolarını gösterir. Sunucu loguna bakmadan wp-admin'den takip edilir.
- * Version: 1.0.0
+ * Version: 1.0.1
  * Author: Veng Haber
  * Text Domain: veng-guvenlik
  */
@@ -27,6 +27,7 @@ if ( file_exists( __DIR__ . '/puc/plugin-update-checker.php' ) ) {
 
 define( 'VENG_SEC_DB_VERSION', '1' );
 define( 'VENG_SEC_RETENTION_DAYS', 7 );
+define( 'VENG_SEC_MAX_BLOCKED', 1000 );
 
 /*
  * TASARIM NOTLARI (bu eklenti, sayfa isteğinde ağır iş yapmama kuralına göre yazıldı):
@@ -43,7 +44,11 @@ function veng_sec_settings() {
 		array(
 			'enabled'        => '1',
 			'threshold'      => 30,   // 60 sn içinde en fazla bu kadar şüpheli istek
+			'day_threshold'  => 25,   // 24 saatte en fazla bu kadar şüpheli puan (yavaş botlar için)
 			'block_minutes'  => 60,
+			'bulk_min'       => 5,    // toplu engelde: en az bu kadar kayıtlı istek yapan IP
+			'bulk_minutes'   => 10080, // toplu/otomatik engel süresi (7 gün)
+			'auto_bulk'      => '1',  // günlük otomatik toplu engel
 			'whitelist'      => '',
 		)
 	);
@@ -170,12 +175,39 @@ function veng_sec_block_ip( $ip, $minutes, $reason, $manual = false ) {
 		'reason' => substr( $reason, 0, 80 ),
 		'manual' => $manual ? 1 : 0,
 	);
-	if ( count( $list ) > 300 ) {
+	if ( count( $list ) > VENG_SEC_MAX_BLOCKED ) {
 		uasort( $list, function ( $a, $b ) { return $b['time'] <=> $a['time']; } );
-		$list = array_slice( $list, 0, 300, true );
+		$list = array_slice( $list, 0, VENG_SEC_MAX_BLOCKED, true );
 	}
 	update_option( 'veng_sec_blocked', $list, true );
 	return true;
+}
+
+/** Çok sayıda IP'yi tek option yazımıyla engeller. */
+function veng_sec_block_many( $ips, $minutes, $reason ) {
+	$list = veng_sec_blocked_list();
+	$now  = time();
+	foreach ( $list as $k => $row ) {
+		if ( $row['until'] < $now ) {
+			unset( $list[ $k ] );
+		}
+	}
+	$n = 0;
+	foreach ( $ips as $ip ) {
+		$list[ $ip ] = array(
+			'until'  => $now + max( 1, (int) $minutes ) * MINUTE_IN_SECONDS,
+			'time'   => $now,
+			'reason' => substr( $reason, 0, 80 ),
+			'manual' => 0,
+		);
+		$n++;
+	}
+	if ( count( $list ) > VENG_SEC_MAX_BLOCKED ) {
+		uasort( $list, function ( $a, $b ) { return $b['time'] <=> $a['time']; } );
+		$list = array_slice( $list, 0, VENG_SEC_MAX_BLOCKED, true );
+	}
+	update_option( 'veng_sec_blocked', $list, true );
+	return $n;
 }
 
 function veng_sec_unblock_ip( $ip ) {
@@ -183,6 +215,7 @@ function veng_sec_unblock_ip( $ip ) {
 	unset( $list[ $ip ] );
 	update_option( 'veng_sec_blocked', $list, true );
 	delete_transient( 'veng_sec_hits_' . md5( $ip ) );
+	delete_transient( 'veng_sec_day_' . md5( $ip ) );
 }
 
 /** Her istekte en erken noktada: engelli IP'ye hiçbir şey render etmeden 403. */
@@ -215,15 +248,113 @@ function veng_sec_register_hit( $weight, $reason ) {
 	if ( '1' !== (string) $s['enabled'] || ! filter_var( $ip, FILTER_VALIDATE_IP ) || veng_sec_is_whitelisted( $ip ) ) {
 		return false;
 	}
+	$mult  = veng_sec_claims_search_bot() ? 5 : 1;
 	$key   = 'veng_sec_hits_' . md5( $ip );
 	$count = (int) get_transient( $key ) + (int) $weight;
 	set_transient( $key, $count, 60 );
-	$limit = (int) $s['threshold'] * ( veng_sec_claims_search_bot() ? 5 : 1 );
-	if ( $count > $limit ) {
+	if ( $count > (int) $s['threshold'] * $mult ) {
 		veng_sec_block_ip( $ip, (int) $s['block_minutes'], 'Otomatik: ' . $reason . ' (' . $count . '/dk)' );
 		return true;
 	}
+	// Yavaş botlar: dakikada az ama gün boyu sürekli deneyenler.
+	$dkey = 'veng_sec_day_' . md5( $ip );
+	$day  = (int) get_transient( $dkey ) + (int) $weight;
+	set_transient( $dkey, $day, DAY_IN_SECONDS );
+	if ( $day > (int) $s['day_threshold'] * $mult ) {
+		veng_sec_block_ip( $ip, max( (int) $s['block_minutes'], 1440 ), 'Otomatik: ' . $reason . ' (' . $day . '/gün)' );
+		return true;
+	}
 	return false;
+}
+
+/* ---------------- Bariz saldırı / bot tespiti ---------------- */
+
+/** Meşru bir ziyaretçinin asla istemeyeceği adres parçaları. Sadece 404 dönen isteklerde değerlendirilir. */
+function veng_sec_attack_needles() {
+	return array(
+		'/.env', '/.git', '/.svn', '/.aws', '/.ssh', '/.ds_store', 'wp-config', 'phpmyadmin', '/pma/', '/adminer',
+		'eval-stdin', '/vendor/phpunit', '/cgi-bin', '/etc/passwd', 'id_rsa', '../', '%2e%2e', 'setup-config.php',
+		'/boaform', '/actuator', '/solr/', '/manager/html', 'wlwmanifest', 'xmlrpc.php', '/shell', 'webshell',
+		'wso.php', 'c99', 'backup.zip', 'backup.sql', '.sql', 'config.json', '/administrator/', 'autodiscover',
+	);
+}
+
+function veng_sec_bad_ua( $ua ) {
+	if ( '' === trim( $ua ) ) {
+		return true;
+	}
+	foreach ( array( 'sqlmap', 'nikto', 'masscan', 'zgrab', 'nmap', 'python-requests', 'python-urllib', 'curl/', 'wget/', 'libwww', 'go-http-client', 'scrapy', 'java/', 'httpclient', 'headlesschrome' ) as $n ) {
+		if ( false !== stripos( $ua, $n ) ) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** @return array{0:int,1:string} puan, sebep */
+function veng_sec_classify_404( $uri, $ua ) {
+	foreach ( veng_sec_attack_needles() as $n ) {
+		if ( false !== stripos( $uri, $n ) ) {
+			return array( 10, 'saldiri' );
+		}
+	}
+	$path = (string) wp_parse_url( $uri, PHP_URL_PATH );
+	if ( preg_match( '/\.php$/i', $path ) ) {
+		return array( 5, 'php404' );
+	}
+	if ( veng_sec_bad_ua( $ua ) ) {
+		return array( 4, 'bot-ua' );
+	}
+	return array( 1, '404' );
+}
+
+/**
+ * Toplu engel adayları: son $since'den beri en az $min_hits kayıtlı isteği olan VEYA saldırı
+ * adresi isteyen IP'ler. Arama botu User-Agent'ı taşıyanlar, Cloudflare/özel IP'ler, beyaz liste,
+ * kendi IP'n ve zaten engelliler hariç.
+ */
+function veng_sec_bulk_candidates( $since, $min_hits, $limit = 500 ) {
+	global $wpdb;
+	$table = $wpdb->prefix . 'veng_sec_log';
+	$args  = array();
+	$atk   = array();
+	foreach ( veng_sec_attack_needles() as $n ) {
+		$atk[]  = 'uri LIKE %s';
+		$args[] = '%' . $wpdb->esc_like( $n ) . '%';
+	}
+	$sbl = array();
+	foreach ( array( 'googlebot', 'bingbot', 'yandexbot', 'duckduckbot', 'applebot', 'facebookexternalhit' ) as $b ) {
+		$sbl[]  = 'ua LIKE %s';
+		$args[] = '%' . $b . '%';
+	}
+	$args[] = (int) $since;
+	$args[] = max( 1, (int) $min_hits );
+	$args[] = (int) $limit;
+	$sql    = 'SELECT ip, MAX(country) country, COUNT(*) c, SUM(' . implode( ' OR ', $atk ) . ') atk, SUM(' . implode( ' OR ', $sbl ) . ") sb
+		FROM {$table} WHERE ts > %d GROUP BY ip HAVING sb = 0 AND (c >= %d OR atk > 0) ORDER BY c DESC LIMIT %d";
+	$rows    = $wpdb->get_results( $wpdb->prepare( $sql, $args ) ); // phpcs:ignore
+	$blocked = veng_sec_blocked_list();
+	$me      = veng_sec_client_ip();
+	$out     = array();
+	foreach ( (array) $rows as $r ) {
+		if ( ! filter_var( $r->ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) || $r->ip === $me || veng_sec_is_whitelisted( $r->ip ) ) {
+			continue;
+		}
+		if ( isset( $blocked[ $r->ip ] ) && $blocked[ $r->ip ]['until'] > time() ) {
+			continue;
+		}
+		$is_cf = false;
+		foreach ( veng_sec_cloudflare_ranges() as $range ) {
+			if ( veng_sec_ip_in_cidr( $r->ip, $range ) ) {
+				$is_cf = true;
+				break;
+			}
+		}
+		if ( ! $is_cf ) {
+			$out[] = $r;
+		}
+	}
+	return $out;
 }
 
 function veng_sec_log_row( $reason, $status ) {
@@ -255,8 +386,10 @@ function veng_sec_on_shutdown() {
 	if ( veng_sec_is_whitelisted( veng_sec_client_ip() ) ) {
 		return;
 	}
-	if ( ! veng_sec_register_hit( 1, '404 patlaması' ) ) {
-		veng_sec_log_row( '404', 404 );
+	$req_uri = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+	list( $weight, $reason ) = veng_sec_classify_404( $req_uri, veng_sec_ua() );
+	if ( ! veng_sec_register_hit( $weight, '404 ' . $reason ) ) {
+		veng_sec_log_row( $reason, 404 );
 	}
 }
 add_action( 'shutdown', 'veng_sec_on_shutdown' );
@@ -328,6 +461,15 @@ function veng_sec_prune() {
 		}
 	}
 	update_option( 'veng_sec_blocked', $list, true );
+
+	// Günlük otomatik toplu engel: son 24 saatte şüpheli bulunan IP'ler.
+	$s = veng_sec_settings();
+	if ( '1' === (string) $s['enabled'] && '1' === (string) $s['auto_bulk'] ) {
+		$cands = veng_sec_bulk_candidates( $now - DAY_IN_SECONDS, (int) $s['bulk_min'] );
+		if ( $cands ) {
+			veng_sec_block_many( wp_list_pluck( $cands, 'ip' ), (int) $s['bulk_minutes'], 'Otomatik toplu' );
+		}
+	}
 }
 add_action( 'veng_sec_prune_event', 'veng_sec_prune' );
 
@@ -352,6 +494,10 @@ function veng_sec_admin_page() {
 				'enabled'       => isset( $_POST['enabled'] ) ? '1' : '0',
 				'threshold'     => max( 5, min( 500, (int) ( $_POST['threshold'] ?? 30 ) ) ),
 				'block_minutes' => max( 1, min( 10080, (int) ( $_POST['block_minutes'] ?? 60 ) ) ),
+				'day_threshold' => max( 5, min( 1000, (int) ( $_POST['day_threshold'] ?? 25 ) ) ),
+				'bulk_min'      => max( 1, min( 500, (int) ( $_POST['bulk_min'] ?? 5 ) ) ),
+				'bulk_minutes'  => max( 60, min( 525600, (int) ( $_POST['bulk_minutes'] ?? 10080 ) ) ),
+				'auto_bulk'     => isset( $_POST['auto_bulk'] ) ? '1' : '0',
 				'whitelist'     => sanitize_textarea_field( wp_unslash( $_POST['whitelist'] ?? '' ) ),
 			), true );
 			echo '<div class="notice notice-success"><p>Ayarlar kaydedildi.</p></div>';
@@ -364,6 +510,11 @@ function veng_sec_admin_page() {
 			} else {
 				echo '<div class="notice notice-error"><p>Geçersiz IP.</p></div>';
 			}
+		} elseif ( 'bulk_block' === $action ) {
+			$cur   = veng_sec_settings();
+			$cands = veng_sec_bulk_candidates( time() - 7 * DAY_IN_SECONDS, (int) $cur['bulk_min'] );
+			$n     = $cands ? veng_sec_block_many( wp_list_pluck( $cands, 'ip' ), max( 60, (int) ( $_POST['minutes'] ?? $cur['bulk_minutes'] ) ), 'Toplu engel' ) : 0;
+			echo '<div class="notice notice-success"><p>' . esc_html( $n ) . ' IP toplu engellendi.</p></div>';
 		} elseif ( 'unblock' === $action ) {
 			veng_sec_unblock_ip( trim( (string) wp_unslash( $_POST['ip'] ?? '' ) ) );
 			echo '<div class="notice notice-success"><p>Engel kaldırıldı.</p></div>';
@@ -384,6 +535,12 @@ function veng_sec_admin_page() {
 	$top_cc  = $wpdb->get_results( $wpdb->prepare( "SELECT country, COUNT(*) c FROM {$table} WHERE ts > %d GROUP BY country ORDER BY c DESC LIMIT 10", $since ) );
 	$recent  = $wpdb->get_results( "SELECT ts, ip, country, uri, status, reason FROM {$table} ORDER BY id DESC LIMIT 40" );
 	$blocked = array_filter( veng_sec_blocked_list(), function ( $r ) { return $r['until'] > time(); } );
+	uasort( $blocked, function ( $a, $b ) { return $b['time'] <=> $a['time']; } );
+	$blocked_total = count( $blocked );
+	$blocked       = array_slice( $blocked, 0, 100, true );
+	$by_reason     = $wpdb->get_results( $wpdb->prepare( "SELECT reason, COUNT(*) c FROM {$table} WHERE ts > %d GROUP BY reason ORDER BY c DESC", $since ) );
+	$cands         = veng_sec_bulk_candidates( time() - 7 * DAY_IN_SECONDS, (int) $s['bulk_min'] );
+	$reason_names  = array( 'saldiri' => 'Bariz saldırı adresi (.env, wp-config, phpmyadmin...)', 'php404' => 'Olmayan .php dosyası taraması', 'bot-ua' => 'Tarayıcı/araç User-Agent\'ı (curl, python, boş...)', '404' => 'Normal 404', 'giris' => 'Başarısız giriş (kaba kuvvet)' );
 	$nonce   = wp_nonce_field( 'veng_sec', '_wpnonce', true, false );
 	?>
 	<div class="wrap">
@@ -393,8 +550,32 @@ function veng_sec_admin_page() {
 			<a class="button<?php echo '24h' === $range ? ' button-primary' : ''; ?>" href="<?php echo esc_url( admin_url( 'admin.php?page=veng-guvenlik&range=24h' ) ); ?>">Son 24 saat</a>
 			<a class="button<?php echo '7d' === $range ? ' button-primary' : ''; ?>" href="<?php echo esc_url( admin_url( 'admin.php?page=veng-guvenlik&range=7d' ) ); ?>">Son 7 gün</a>
 			<strong style="margin-left:12px;">Kaydedilen şüpheli istek: <?php echo esc_html( number_format_i18n( $total ) ); ?></strong>
-			<strong style="margin-left:12px;">Şu an engelli IP: <?php echo esc_html( count( $blocked ) ); ?></strong>
+			<strong style="margin-left:12px;">Şu an engelli IP: <?php echo esc_html( $blocked_total ); ?></strong>
 		</p>
+
+		<div style="background:#fff;border:1px solid #c3c4c7;border-left:4px solid #d63638;padding:12px 16px;margin:12px 0;">
+			<h2 style="margin-top:0;">Toplu engelle</h2>
+			<p>Son 7 günde en az <b><?php echo esc_html( (int) $s['bulk_min'] ); ?></b> şüpheli istek yapan veya bariz saldırı adresi (.env, wp-config, phpmyadmin vb.) isteyen IP'ler. Arama botu (Google/Bing...) gibi görünenler, Cloudflare IP'leri, beyaz liste ve senin IP'n dışarıda bırakılır.</p>
+			<?php if ( $cands ) : ?>
+				<p><strong><?php echo esc_html( count( $cands ) ); ?> IP engellenmeyi bekliyor</strong> (örnek: <?php echo esc_html( implode( ', ', array_map( function ( $r ) { return $r->ip . ' (' . ( $r->country ?: '?' ) . ', ' . $r->c . ')'; }, array_slice( $cands, 0, 5 ) ) ) ); ?>...)</p>
+				<form method="post" onsubmit="return confirm('Listedeki tüm IP\'ler engellenecek. Devam?');"><?php echo $nonce; // phpcs:ignore ?>
+					<input type="hidden" name="veng_sec_action" value="bulk_block">
+					<select name="minutes"><option value="1440">1 gün</option><option value="10080" selected>7 gün</option><option value="43200">30 gün</option><option value="525600">1 yıl</option></select>
+					<button class="button button-primary">Hepsini engelle (<?php echo esc_html( count( $cands ) ); ?> IP)</button>
+				</form>
+			<?php else : ?>
+				<p>Engellenmeyi bekleyen IP yok.</p>
+			<?php endif; ?>
+			<p class="description">Otomatik toplu engel <?php echo '1' === (string) $s['auto_bulk'] ? '<b>açık</b>: her gün son 24 saatin şüphelileri kendiliğinden engellenir.' : '<b>kapalı</b> (Ayarlar bölümünden açılır).'; ?></p>
+		</div>
+
+		<?php if ( $by_reason ) : ?>
+			<p><strong>Şüpheli istek sebepleri:</strong>
+			<?php foreach ( $by_reason as $r ) : ?>
+				<span style="display:inline-block;background:#f0f0f1;padding:2px 8px;margin:2px 6px 2px 0;border-radius:3px;"><?php echo esc_html( ( $reason_names[ $r->reason ] ?? $r->reason ) . ': ' . number_format_i18n( $r->c ) ); ?></span>
+			<?php endforeach; ?>
+			</p>
+		<?php endif; ?>
 
 		<h2>Engelli IP'ler</h2>
 		<?php if ( $blocked ) : ?>
@@ -465,6 +646,11 @@ function veng_sec_admin_page() {
 				<tr><th>Koruma</th><td><label><input type="checkbox" name="enabled" <?php checked( '1', (string) $s['enabled'] ); ?>> Açık (otomatik engelleme)</label></td></tr>
 				<tr><th>Eşik</th><td><input type="number" name="threshold" value="<?php echo esc_attr( $s['threshold'] ); ?>" min="5" max="500"> şüpheli istek / 60 sn (başarısız giriş 6 puan sayılır)</td></tr>
 				<tr><th>Engel süresi</th><td><input type="number" name="block_minutes" value="<?php echo esc_attr( $s['block_minutes'] ); ?>" min="1" max="10080"> dakika</td></tr>
+				<tr><th>Günlük eşik</th><td><input type="number" name="day_threshold" value="<?php echo esc_attr( $s['day_threshold'] ); ?>" min="5" max="1000"> şüpheli puan / 24 saat (bariz saldırı isteği 10 puan, .php taraması 5, bot User-Agent 4, normal 404 1). Yavaş botları yakalar; aşan IP en az 1 gün engellenir.</td></tr>
+				<tr><th>Toplu engel</th><td>
+					<label><input type="checkbox" name="auto_bulk" <?php checked( '1', (string) $s['auto_bulk'] ); ?>> Her gün otomatik toplu engelle</label><br>
+					En az <input type="number" name="bulk_min" value="<?php echo esc_attr( $s['bulk_min'] ); ?>" min="1" max="500"> kayıtlı şüpheli isteği olan IP'ler, <input type="number" name="bulk_minutes" value="<?php echo esc_attr( $s['bulk_minutes'] ); ?>" min="60" max="525600"> dakika engellenir (10080 = 7 gün). Bariz saldırı adresi isteyen IP'ler bu sayıya bakılmadan dahil edilir.
+				</td></tr>
 				<tr><th>Beyaz liste</th><td><textarea name="whitelist" rows="4" class="large-text code" placeholder="Her satıra bir IP veya CIDR (ör. 1.2.3.4 ya da 10.0.0.0/24)"><?php echo esc_textarea( $s['whitelist'] ); ?></textarea><p class="description">Arama botu User-Agent'ı taşıyanlara eşik 5 kat gevşek uygulanır (User-Agent taklit edilebildiği için tam muaf değil). Giriş yapmış kullanıcılar asla engellenmez.</p></td></tr>
 			</table>
 			<p><button class="button button-primary">Kaydet</button></p>
