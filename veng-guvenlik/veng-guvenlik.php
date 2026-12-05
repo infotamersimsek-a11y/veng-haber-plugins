@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Veng Güvenlik
  * Description: Bot/tarama trafiğini kaydeder ve izler (404 patlamaları, kaba kuvvet girişleri), aşırı istek yapan IP'leri otomatik geçici engeller, panelde en çok istek yapan IP/adres/bot tablolarını gösterir. Sunucu loguna bakmadan wp-admin'den takip edilir.
- * Version: 1.0.1
+ * Version: 1.0.2
  * Author: Veng Haber
  * Text Domain: veng-guvenlik
  */
@@ -180,6 +180,7 @@ function veng_sec_block_ip( $ip, $minutes, $reason, $manual = false ) {
 		$list = array_slice( $list, 0, VENG_SEC_MAX_BLOCKED, true );
 	}
 	update_option( 'veng_sec_blocked', $list, true );
+	veng_sec_purge_log_for( array( $ip ) );
 	return true;
 }
 
@@ -207,7 +208,17 @@ function veng_sec_block_many( $ips, $minutes, $reason ) {
 		$list = array_slice( $list, 0, VENG_SEC_MAX_BLOCKED, true );
 	}
 	update_option( 'veng_sec_blocked', $list, true );
+	veng_sec_purge_log_for( $ips );
 	return $n;
+}
+
+/** Engellenen IP'lerin log satırlarını siler (listelerde tekrar görünmesinler). */
+function veng_sec_purge_log_for( $ips ) {
+	global $wpdb;
+	foreach ( array_chunk( array_values( $ips ), 200 ) as $chunk ) {
+		$ph = implode( ',', array_fill( 0, count( $chunk ), '%s' ) );
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->prefix}veng_sec_log WHERE ip IN ({$ph})", $chunk ) ); // phpcs:ignore
+	}
 }
 
 function veng_sec_unblock_ip( $ip ) {
@@ -577,21 +588,7 @@ function veng_sec_admin_page() {
 			</p>
 		<?php endif; ?>
 
-		<h2>Engelli IP'ler</h2>
-		<?php if ( $blocked ) : ?>
-			<table class="widefat striped"><thead><tr><th>IP</th><th>Sebep</th><th>Bitiş</th><th></th></tr></thead><tbody>
-			<?php foreach ( $blocked as $ip => $row ) : ?>
-				<tr>
-					<td><code><?php echo esc_html( $ip ); ?></code></td>
-					<td><?php echo esc_html( $row['reason'] ); ?></td>
-					<td><?php echo esc_html( wp_date( 'd.m.Y H:i', $row['until'] ) ); ?></td>
-					<td><form method="post"><?php echo $nonce; // phpcs:ignore ?><input type="hidden" name="veng_sec_action" value="unblock"><input type="hidden" name="ip" value="<?php echo esc_attr( $ip ); ?>"><button class="button">Engeli kaldır</button></form></td>
-				</tr>
-			<?php endforeach; ?>
-			</tbody></table>
-		<?php else : ?>
-			<p>Şu an engelli IP yok.</p>
-		<?php endif; ?>
+		<p class="description">Engellenen IP'ler listelenmez; süresi dolunca kendiliğinden silinir, engellenir engellenmez kayıtları da temizlenir.</p>
 		<form method="post" style="margin-top:10px;"><?php echo $nonce; // phpcs:ignore ?>
 			<input type="hidden" name="veng_sec_action" value="block">
 			<input type="text" name="ip" placeholder="IP adresi" class="regular-text">
