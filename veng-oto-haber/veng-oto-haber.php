@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Oto Haber AI
  * Description: RSS kaynaklarından otomatik haber çeker, Claude ile editöryel kurallara göre yeniden yazar ve yayınlar. Tema bağımsız çalışır, hangi tema aktif olursa olsun devam eder.
- * Version: 1.0.71
+ * Version: 1.0.72
  * Author: Veng Haber
  */
 
@@ -11,13 +11,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 // Sunucuyu yormamak için günlük en fazla bu kadar haber eklenir.
-define( 'VENG_OH_DAILY_CAP', 30 );
+define( 'VENG_OH_DAILY_CAP', 15 );
 // Dünya (yabancı) kaynaklardan günlük en fazla bu kadar haber alınır — sert sınır,
 // aşılınca o kaynaklardan gelen adaylar o gün için hiç değerlendirilmez.
-define( 'VENG_OH_WORLD_DAILY_CAP', 4 );
+define( 'VENG_OH_WORLD_DAILY_CAP', 2 );
 // Kürt bölgesi kaynaklarından günlük en az bu kadar haber hedeflenir — aday varsa
 // önce bu kaynaklardan seçilir, kalan boşluk normal sıralamayla doldurulur.
-define( 'VENG_OH_KURDISH_DAILY_MIN', 15 );
+define( 'VENG_OH_KURDISH_DAILY_MIN', 8 );
 // Bölge hedefi (yukarıdaki) genel toplamı garanti eder ama TEK TEK kaynakları değil —
 // Kürt bölgesi hedefine başka kaynaklardan (ör. Rudaw, Mücadele Gazetesi) ulaşılınca
 // sistem "zorla seç" modundan çıkıyor, bu da bazı kaynakların (ör. Mezopotamya Ajansı)
@@ -25,12 +25,12 @@ define( 'VENG_OH_KURDISH_DAILY_MIN', 15 );
 // kaybediyordu. Bu yüzden belirli kaynaklara AYRI, kendi günlük asgari sayıları da var;
 // bu sayıya henüz ulaşmamış bir kaynağın adayı varsa, diğer her şeyden önce o seçilir.
 define( 'VENG_OH_SOURCE_DAILY_MINS', array(
-	'Mezopotamya Ajansı' => 4,
-	'Channel8'            => 4,
+	'Mezopotamya Ajansı' => 3,
+	'Channel8'            => 2,
 ) );
 // Amedspor/bölge kulüpleri spor haberleri günlük 30 sınırının DIŞINDA sayılır (ayrı,
 // ek bir hak) — ama bu da sınırsız değil, haber yoğunluğuna göre günlük en fazla bu kadar.
-define( 'VENG_OH_REGIONAL_SPORTS_DAILY_CAP', 10 );
+define( 'VENG_OH_REGIONAL_SPORTS_DAILY_CAP', 4 );
 // Haberler sadece bu saat aralığında (site saatine göre) çekilir.
 define( 'VENG_OH_ACTIVE_HOUR_START', 6 );
 define( 'VENG_OH_ACTIVE_HOUR_END', 22 );
@@ -393,7 +393,33 @@ function veng_oh_fetch_og_meta( $url, $user_agent = 'Mozilla/5.0 (compatible; Ve
 	// HTML özniteliklerinde & işareti &amp; olarak kaçırılır — decode etmeden kullanınca
 	// sorgu parametreli görsel URL'leri (ör. Rudaw'ın Next.js image proxy'si) bozuluyordu.
 	$image = html_entity_decode( veng_oh_match_meta_content( $html, 'og:image' ), ENT_QUOTES, 'UTF-8' );
-	return array( 'title' => $title, 'summary' => $summary, 'image' => $image );
+	return array( 'title' => $title, 'summary' => $summary, 'image' => $image, 'body' => veng_oh_extract_article_text( $html ) );
+}
+
+/**
+ * Sayfadaki haber metnini (<article> varsa onun, yoksa tüm <p>'ler) çıkarır; kısa/menü benzeri
+ * paragrafları atar. Yeniden yazma modeline özetten çok daha zengin kaynak vermek için (en fazla ~4000 karakter).
+ */
+function veng_oh_extract_article_text( $html ) {
+	if ( preg_match( '/<article\b[\s\S]*?<\/article>/i', $html, $m ) ) {
+		$html = $m[0];
+	}
+	$html = preg_replace( '/<(script|style|nav|footer|aside|form)\b[\s\S]*?<\/\1>/i', ' ', $html );
+	if ( ! preg_match_all( '/<p\b[^>]*>([\s\S]*?)<\/p>/i', $html, $ms ) ) {
+		return '';
+	}
+	$out = '';
+	foreach ( $ms[1] as $p ) {
+		$t = trim( preg_replace( '/\s+/u', ' ', html_entity_decode( wp_strip_all_tags( $p ), ENT_QUOTES, 'UTF-8' ) ) );
+		if ( mb_strlen( $t ) < 60 ) {
+			continue;
+		}
+		$out .= $t . "\n";
+		if ( mb_strlen( $out ) > 4000 ) {
+			break;
+		}
+	}
+	return mb_substr( trim( $out ), 0, 4000 );
 }
 
 /** Feed öğesinden kapak görseli URL'i çıkarır: media:thumbnail, media:content, enclosure, sonra gömülü <img>. */
@@ -682,16 +708,18 @@ function veng_oh_editorial_rewrite( $item, $source ) {
 		. veng_oh_terminology_rule()
 		. "- Magazinsel/abartılı ifadelerden kaçın, gazetecilik standardına uygun ol.\n\n"
 		. 'Orijinal başlık: "' . $item['title'] . "\"\n"
-		. 'Orijinal özet: "' . mb_substr( $item['summary'], 0, 600 ) . "\"\n\n"
+		. 'Orijinal özet: "' . mb_substr( $item['summary'], 0, 600 ) . "\"\n"
+		. ( ! empty( $item['body'] ) ? 'Kaynağın haber metni (tek bilgi kaynağın bu; metindeki önemli olguları, kişileri, yerleri, sayıları eksiksiz ve doğru aktar, ama cümleleri KOPYALAMA):' . "\n\"\"\"\n" . $item['body'] . "\n\"\"\"\n" : '' )
+		. "\n"
 		. "Şunu JSON olarak döndür (başka hiçbir şey yazma):\n"
 		. '{"title": "...", "summary": "...", "content_html": "<p>...</p><p>...</p><p>...</p>"}' . "\n"
-		. 'content_html en az 3-4 paragraf olsun — sadece tek cümleyi tekrar etme, konunun bağlamını/önemini de (verilen bilgiyle sınırlı kalarak) açıklayarak detaylandır.';
+		. 'content_html 4-6 paragraf olsun: ilk paragraf olayın özü (kim, ne, nerede, ne zaman), sonrakiler ayrıntılar, kaynaktaki açıklamalar/atıflar ve bağlam. Sadece tek cümleyi tekrar etme; kaynak metindeki önemli bilgilerin hiçbirini atlama. Başlık kısa, bilgilendirici ve tıklama tuzağı içermeyen bir haber başlığı olsun; "summary" 1-2 cümlelik net özet olsun.';
 
 	$res = veng_oh_call_claude( array(
 		'model'      => 'claude-sonnet-5',
-		'max_tokens' => 3072,
+		'max_tokens' => 3500,
 		'messages'   => array( array( 'role' => 'user', 'content' => $prompt ) ),
-	), 40, 'yeniden-yaz' );
+	), 60, 'yeniden-yaz' );
 
 	if ( is_wp_error( $res ) ) {
 		veng_oh_log( 'Anthropic isteği başarısız: ' . $res->get_error_message() );
@@ -874,16 +902,16 @@ function veng_oh_import_story( $story ) {
 		}
 	}
 
+	// Günde az haber yazıldığı için her haberin sayfası çekilir: tam metin yeniden yazmaya kaynak olur.
 	foreach ( $story as &$c ) {
-		if ( empty( $c['item']['summary'] ) || empty( $c['item']['image'] ) ) {
-			$og = veng_oh_fetch_og_meta( $c['item']['link'] );
-			if ( empty( $c['item']['summary'] ) ) {
-				$c['item']['summary'] = $og['summary'];
-			}
-			if ( empty( $c['item']['image'] ) ) {
-				$c['item']['image'] = $og['image'];
-			}
+		$og = veng_oh_fetch_og_meta( $c['item']['link'] );
+		if ( empty( $c['item']['summary'] ) ) {
+			$c['item']['summary'] = $og['summary'];
 		}
+		if ( empty( $c['item']['image'] ) ) {
+			$c['item']['image'] = $og['image'];
+		}
+		$c['item']['body'] = $og['body'] ?? '';
 	}
 	unset( $c );
 
@@ -1039,7 +1067,7 @@ function veng_oh_repair_one( $post_id ) {
 	}
 	$og      = veng_oh_fetch_og_meta( $link );
 	$summary = $og['summary'] ? $og['summary'] : (string) $post->post_excerpt;
-	$draft   = veng_oh_editorial_rewrite( array( 'title' => $post->post_title, 'summary' => $summary, 'link' => $link, 'image' => '' ), $source );
+	$draft   = veng_oh_editorial_rewrite( array( 'title' => $post->post_title, 'summary' => $summary, 'body' => $og['body'] ?? '', 'link' => $link, 'image' => '' ), $source );
 	if ( ! $draft ) {
 		return false;
 	}
@@ -1048,6 +1076,9 @@ function veng_oh_repair_one( $post_id ) {
 	$body    = veng_oh_fix_terminology( $draft['content_html'] );
 	$res     = wp_update_post( array(
 		'ID'           => $post_id,
+		// Taslağın tarihi yayınlanırken "şimdi"ye kaymasın (WP, post_date_gmt boşsa tarihi sıfırlar).
+		'post_date'     => $post->post_date,
+		'post_date_gmt' => get_gmt_from_date( $post->post_date ),
 		'post_title'   => wp_strip_all_tags( $title ),
 		'post_excerpt' => wp_strip_all_tags( $excerpt ),
 		'post_content' => $body . "\n" . '<p><em>Güncel Haber Kaynak: ' . esc_html( $source ) . '</em></p>',
@@ -1487,8 +1518,16 @@ function veng_oh_group_and_pick_stories( $candidates, $limit ) {
 		$list .= "\n";
 	}
 
+	// Günde az (15) haber yayınlandığı için SEÇİCİ olunur: günün ilk birkaç haberinden sonra, yeterince
+	// önemli aday yoksa model boş liste dönebilir (o saat haber eklenmez).
+	$daily_now   = veng_oh_get_daily_count();
+	$allow_empty = (int) $daily_now['count'] >= 4;
+	$bar = $allow_empty
+		? "SEÇİCİ OL: Bu site günde sadece ~15 haber yayınlıyor. Yalnızca gerçekten haber değeri yüksek olanları seç (can kaybı/yaralanma, önemli siyasi/yargısal gelişme, bölgeyi ve Kürtleri doğrudan ilgilendiren somut olay, büyük afet, önemli sonuç/başarı). Rutin duyuru, kutlama, basın açıklaması, tekrar eden/az bilgi içeren, magazin ve düşük değerli haberleri seçme. Yeterince önemli aday yoksa {$limit} grubu doldurmaya ZORLAMA; az seç veya hiç seçme (boş dizi).\n"
+		: '';
 	$prompt = "Aşağıda bu saat içinde yayına aday " . count( $candidates ) . " haber başlığı var. Farklı kaynaklardan gelen ama AYNI olayı/konuyu anlatan başlıkları aynı grupta topla (ör. 3 farklı kaynak aynı saldırıyı/açıklamayı farklı başlıklarla veriyorsa bunlar bir grup). Konusu farklı olanları tek başına kendi grubunda bırak. ÖNEMLİ: Bir gruba SADECE aynı somut olayı/açıklamayı anlatanlar girer; aynı geniş başlık altında olsalar bile (ör. hepsi 'çözüm süreci' ile ilgili) farklı olaylar, farklı kişilerin açıklamaları ya da farklı yerlerde yaşananlar AYRI gruptadır. Emin değilsen ayrı bırak. Bir grupta en fazla 3 başlık olsun.\n\n"
 		. "Sonra grupları editöryel önceliğe göre sırala ve en öncelikli {$limit} grubu seç.\n"
+		. $bar
 		. "Öncelik ver (yüksekten düşüğe):\n"
 		. "1) Kürt coğrafyasını (Diyarbakır, Mardin, Batman, Urfa/Şanlıurfa, Van, Hakkari, Şırnak, Siirt, Ağrı, Muş, Bitlis gibi doğu/güneydoğu illeri) ve Kürtlerle ilgili HER konudaki haberler (siyaset, kültür-sanat, toplum, ekonomi, SPOR dahil — özellikle Amedspor ve bölge kulüpleri maç/transfer haberleri de buraya girer, rutin spor sayılmaz) — bu sitenin ana odağı, bunlara geniş yer ver. AMA il bazlı yerel kaynaklardan (Van Haber Merkezi, Wan Haber, Mardin GZT, Mardin Haber, Şanlıurfa Gazetesi, Batman Burada, Batman Pusula, Çolemêrg Haber, Şırnak Haber73, Siirt'te Sonsöz, Ağrı04Haber, Haber49, Bitlis Haber13) gelen haberlerde ÖNEMLİ/GERÇEK haber ile BASİT/RUTİN duyuruyu ayır: can kaybı, yaralanma, trafik kazası, doğal afet (sel, fırtına, deprem vb.), önemli bir maç/turnuva SONUCU (galibiyet/final/şampiyonluk gibi somut başarı) önceliklidir; sadece 'katıldı', 'temsil ediyor', 'başarı diledi', kutlama/duyuru mesajı türünden, haber değeri düşük, ana akımın her gün yayınladığı türden basit anonsları SEÇME — bu site ana akım yerel basın gibi her küçük duyuruyu haberleştirmez.\n"
 		. "2) Dünya gündemini doğrudan ilgilendiren önemli gelişmeler (uluslararası siyaset, savaş/çatışma, büyük afet, dünya kültür-sanatı).\n"
@@ -1523,6 +1562,9 @@ function veng_oh_group_and_pick_stories( $candidates, $limit ) {
 		return $fallback;
 	}
 	$parsed = json_decode( $m[0], true );
+	if ( $allow_empty && isset( $parsed['groups'] ) && is_array( $parsed['groups'] ) && ! $parsed['groups'] ) {
+		return array(); // model: bu turda yayına değer haber yok
+	}
 	if ( empty( $parsed['groups'] ) || ! is_array( $parsed['groups'] ) ) {
 		return $fallback;
 	}
@@ -2241,7 +2283,7 @@ function veng_oh_settings_page() {
 							</div>
 						<?php endforeach; ?>
 					</div>
-					<p class="vo-note">Kürt bölgesi hedefi alt sınır, Dünya tavandır. Bölge spor, günlük 30 sınırının dışında ek haktır. Turda en fazla <?php echo esc_html( VENG_OH_RUN_CAP ); ?> haber.</p>
+					<p class="vo-note">Kürt bölgesi hedefi alt sınır, Dünya tavandır. Bölge spor, günlük sınırın dışında ek haktır. Turda en fazla <?php echo esc_html( VENG_OH_RUN_CAP ); ?> haber.</p>
 				</section>
 			</div>
 
