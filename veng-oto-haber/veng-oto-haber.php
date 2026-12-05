@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Oto Haber AI
  * Description: RSS kaynaklarından otomatik haber çeker, Claude ile editöryel kurallara göre yeniden yazar ve yayınlar. Tema bağımsız çalışır, hangi tema aktif olursa olsun devam eder.
- * Version: 1.0.72
+ * Version: 1.0.73
  * Author: Veng Haber
  */
 
@@ -1113,31 +1113,55 @@ function veng_oh_run_repair() {
 		}
 		// Eski (bayat) API hatası kaydı yanlışlıkla durdurmasın; yeni hata olursa çağrı yeniden yazar.
 		delete_option( 'veng_oh_last_api_error' );
-		$stop = false;
-		foreach ( $GLOBALS['wpdb']->get_col( veng_oh_repair_candidates_sql( 3 ) ) as $id ) {
-			update_post_meta( $id, '_veng_repair_tries', (int) get_post_meta( $id, '_veng_repair_tries', true ) + 1 );
+		// Bir sonraki turu İŞE BAŞLAMADAN planla: bu tur zaman aşımı/fatal ile ölse bile zincir kopmaz.
+		wp_schedule_single_event( time() + 60, 'veng_oh_repair_event' );
+		$delay = 20;
+		foreach ( $GLOBALS['wpdb']->get_col( veng_oh_repair_candidates_sql( 2 ) ) as $id ) {
 			if ( veng_oh_repair_one( (int) $id ) ) {
 				$stats['done']++;
 				$stats['note'] = '';
-			} else {
-				$stats['failed']++;
-				if ( get_option( 'veng_oh_last_api_error' ) ) {
-					$stats['note'] = 'API hatası, durdu: ' . mb_substr( (string) ( get_option( 'veng_oh_last_api_error' )['reason'] ?? '' ), 0, 120 );
-					$stop = true;
-					break;
-				}
+				continue;
 			}
+			$err = get_option( 'veng_oh_last_api_error' );
+			if ( $err ) {
+				$reason = (string) ( $err['reason'] ?? '' );
+				// Kalıcı hata (anahtar/kredi): dur. Geçici hata (429/5xx/zaman aşımı): 5 dk bekleyip devam.
+				if ( preg_match( '/^(401|403)|credit|billing|invalid x-api-key/i', $reason ) ) {
+					$stats['note'] = 'API hatası, durdu: ' . mb_substr( $reason, 0, 120 );
+					update_option( 'veng_oh_repair_stats', $stats, false );
+					update_option( 'veng_oh_repair_active', 0 );
+					wp_clear_scheduled_hook( 'veng_oh_repair_event' );
+					return;
+				}
+				$stats['note'] = 'Geçici API hatası, 5 dk sonra devam: ' . mb_substr( $reason, 0, 100 );
+				$delay         = 300;
+				break; // haberin deneme hakkı yanmasın
+			}
+			// Yazım doğrulaması geçemedi (çok benzer/çok kısa): bu haberin deneme hakkı bir azalır.
+			$stats['failed']++;
+			update_post_meta( $id, '_veng_repair_tries', (int) get_post_meta( $id, '_veng_repair_tries', true ) + 1 );
 		}
 		update_option( 'veng_oh_repair_stats', $stats, false );
 		delete_transient( 'veng_oh_admin_stats' );
-		if ( ! $stop && veng_oh_repair_count() > 0 ) {
-			wp_schedule_single_event( time() + 20, 'veng_oh_repair_event' );
+		wp_clear_scheduled_hook( 'veng_oh_repair_event' );
+		if ( veng_oh_repair_count() > 0 ) {
+			wp_schedule_single_event( time() + $delay, 'veng_oh_repair_event' );
+		} else {
+			update_option( 'veng_oh_repair_active', 0 );
 		}
 	} finally {
 		delete_transient( 'veng_oh_repair_running' );
 	}
 }
 add_action( 'veng_oh_repair_event', 'veng_oh_run_repair' );
+
+/** Kendi kendini onarma: onarım aktif ama planlı tur yoksa (zincir koptuysa) yeniden planlar. Sorgu yok, sadece option/cron okuması. */
+function veng_oh_repair_watchdog() {
+	if ( get_option( 'veng_oh_repair_active' ) && ! wp_next_scheduled( 'veng_oh_repair_event' ) && ! get_transient( 'veng_oh_repair_running' ) ) {
+		wp_schedule_single_event( time() + 15, 'veng_oh_repair_event' );
+	}
+}
+add_action( 'init', 'veng_oh_repair_watchdog' );
 
 /** Feed'deki görsel URL'ini indirip kapak görseli olarak ayarlar; başarısız olursa sessizce geçilir. */
 /** .jfif WP'nin varsayılan izinli mime listesinde yok — media_sideload_image() bu yüzden reddediyordu. */
@@ -1984,11 +2008,13 @@ function veng_oh_settings_page() {
 		$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key = '_veng_repair_tries'" );
 		delete_option( 'veng_oh_repair_stats' );
 		delete_transient( 'veng_oh_repair_running' );
+		update_option( 'veng_oh_repair_active', 1, true ); // zincir koparsa watchdog yeniden başlatır
+		wp_clear_scheduled_hook( 'veng_oh_repair_event' );
 		wp_schedule_single_event( time(), 'veng_oh_repair_event' );
 		if ( function_exists( 'spawn_cron' ) ) {
 			spawn_cron();
 		}
-		echo '<div class="notice notice-success"><p>Taslak haberlerin yeniden yazımı arka planda başladı (her 20 saniyede 3 haber). Sayfayı birkaç dakika sonra yenile.</p></div>';
+		echo '<div class="notice notice-success"><p>Taslak haberlerin yeniden yazımı arka planda başladı (her turda 2 haber, kendiliğinden devam eder; geçici API hatasında 5 dk bekler). Sayfayı birkaç dakika sonra yenile.</p></div>';
 	}
 
 	if ( isset( $_POST['veng_oh_reset_daily_count'] ) && check_admin_referer( 'veng_oh_settings' ) ) {
