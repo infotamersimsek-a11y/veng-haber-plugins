@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Veng Güvenlik
  * Description: Bot/tarama trafiğini kaydeder ve izler (404 patlamaları, kaba kuvvet girişleri), aşırı istek yapan IP'leri otomatik geçici engeller, panelde en çok istek yapan IP/adres/bot tablolarını gösterir. Sunucu loguna bakmadan wp-admin'den takip edilir.
- * Version: 1.0.2
+ * Version: 1.0.3
  * Author: Veng Haber
  * Text Domain: veng-guvenlik
  */
@@ -526,6 +526,13 @@ function veng_sec_admin_page() {
 			$cands = veng_sec_bulk_candidates( time() - 7 * DAY_IN_SECONDS, (int) $cur['bulk_min'] );
 			$n     = $cands ? veng_sec_block_many( wp_list_pluck( $cands, 'ip' ), max( 60, (int) ( $_POST['minutes'] ?? $cur['bulk_minutes'] ) ), 'Toplu engel' ) : 0;
 			echo '<div class="notice notice-success"><p>' . esc_html( $n ) . ' IP toplu engellendi.</p></div>';
+		} elseif ( 'purge_404' === $action ) {
+			// Önce bot adaylarını engelle (kayıt silinince aday kalmaz), sonra tüm 404 kayıtlarını sil.
+			$cur   = veng_sec_settings();
+			$cands = veng_sec_bulk_candidates( time() - VENG_SEC_RETENTION_DAYS * DAY_IN_SECONDS, (int) $cur['bulk_min'] );
+			$n     = $cands ? veng_sec_block_many( wp_list_pluck( $cands, 'ip' ), (int) $cur['bulk_minutes'], 'Toplu engel' ) : 0;
+			$del   = (int) $wpdb->query( "DELETE FROM {$table} WHERE status = 404" );
+			echo '<div class="notice notice-success"><p>' . esc_html( $n ) . ' IP engellendi, ' . esc_html( number_format_i18n( $del ) ) . ' adet 404 kaydı silindi.</p></div>';
 		} elseif ( 'unblock' === $action ) {
 			veng_sec_unblock_ip( trim( (string) wp_unslash( $_POST['ip'] ?? '' ) ) );
 			echo '<div class="notice notice-success"><p>Engel kaldırıldı.</p></div>';
@@ -577,6 +584,10 @@ function veng_sec_admin_page() {
 			<?php else : ?>
 				<p>Engellenmeyi bekleyen IP yok.</p>
 			<?php endif; ?>
+			<form method="post" style="margin-top:8px;" onsubmit="return confirm('Önce şüpheli IP\'ler engellenecek, sonra TÜM 404 kayıtları silinecek. Devam?');"><?php echo $nonce; // phpcs:ignore ?>
+				<input type="hidden" name="veng_sec_action" value="purge_404">
+				<button class="button">Şüphelileri engelle + tüm 404 kayıtlarını sil</button>
+			</form>
 			<p class="description">Otomatik toplu engel <?php echo '1' === (string) $s['auto_bulk'] ? '<b>açık</b>: her gün son 24 saatin şüphelileri kendiliğinden engellenir.' : '<b>kapalı</b> (Ayarlar bölümünden açılır).'; ?></p>
 		</div>
 
