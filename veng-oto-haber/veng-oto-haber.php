@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Oto Haber AI
  * Description: RSS kaynaklarından otomatik haber çeker, Claude ile editöryel kurallara göre yeniden yazar ve yayınlar. Tema bağımsız çalışır, hangi tema aktif olursa olsun devam eder.
- * Version: 1.0.73
+ * Version: 1.0.74
  * Author: Veng Haber
  */
 
@@ -1077,6 +1077,7 @@ function veng_oh_repair_one( $post_id ) {
 	$res     = wp_update_post( array(
 		'ID'           => $post_id,
 		// Taslağın tarihi yayınlanırken "şimdi"ye kaymasın (WP, post_date_gmt boşsa tarihi sıfırlar).
+		'edit_date'     => true, // yoksa WP, taslak yayınlanırken tarihi yine "şimdi"ye çeker
 		'post_date'     => $post->post_date,
 		'post_date_gmt' => get_gmt_from_date( $post->post_date ),
 		'post_title'   => wp_strip_all_tags( $title ),
