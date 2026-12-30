@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Oto Haber AI
  * Description: RSS kaynaklarından otomatik haber çeker, Claude ile editöryel kurallara göre yeniden yazar ve yayınlar. Tema bağımsız çalışır, hangi tema aktif olursa olsun devam eder.
- * Version: 1.0.74
+ * Version: 1.0.75
  * Author: Veng Haber
  */
 
@@ -607,7 +607,13 @@ function veng_oh_budget_exceeded() {
 
 /** Tahmini USD/1M token (girdi, çıktı). Kesin rakam için Console'a bak. */
 function veng_oh_price_per_mtok( $model ) {
-	return false !== strpos( $model, 'haiku' ) ? array( 1.0, 5.0 ) : array( 2.0, 10.0 );
+	// Sonnet 5 tanıtım fiyatı (2/10) 2026-08-31'de bitti; güncel liste fiyatı 3/15.
+	return false !== strpos( $model, 'haiku' ) ? array( 1.0, 5.0 ) : array( 3.0, 15.0 );
+}
+
+/** Yeniden yazma modeli: varsayılan Haiku (Sonnet'in ~1/3 maliyeti); ayarlardan Sonnet'e alınabilir. */
+function veng_oh_rewrite_model() {
+	return 'sonnet' === get_option( 'veng_oh_rewrite_model', 'haiku' ) ? 'claude-sonnet-5' : 'claude-haiku-4-5';
 }
 
 function veng_oh_render_usage() {
@@ -716,7 +722,7 @@ function veng_oh_editorial_rewrite( $item, $source ) {
 		. 'content_html 4-6 paragraf olsun: ilk paragraf olayın özü (kim, ne, nerede, ne zaman), sonrakiler ayrıntılar, kaynaktaki açıklamalar/atıflar ve bağlam. Sadece tek cümleyi tekrar etme; kaynak metindeki önemli bilgilerin hiçbirini atlama. Başlık kısa, bilgilendirici ve tıklama tuzağı içermeyen bir haber başlığı olsun; "summary" 1-2 cümlelik net özet olsun.';
 
 	$res = veng_oh_call_claude( array(
-		'model'      => 'claude-sonnet-5',
+		'model'      => veng_oh_rewrite_model(),
 		'max_tokens' => 3500,
 		'messages'   => array( array( 'role' => 'user', 'content' => $prompt ) ),
 	), 60, 'yeniden-yaz' );
@@ -1983,6 +1989,7 @@ function veng_oh_settings_page() {
 	if ( isset( $_POST['veng_oh_save_settings'] ) && check_admin_referer( 'veng_oh_settings' ) ) {
 		update_option( 'veng_oh_anthropic_api_key', sanitize_text_field( wp_unslash( $_POST['veng_oh_anthropic_api_key'] ?? '' ) ) );
 		update_option( 'veng_oh_monthly_budget', max( 1, (float) ( $_POST['veng_oh_monthly_budget'] ?? 60 ) ) );
+		update_option( 'veng_oh_rewrite_model', 'sonnet' === ( $_POST['veng_oh_rewrite_model'] ?? 'haiku' ) ? 'sonnet' : 'haiku' );
 		echo '<div class="notice notice-success"><p>Ayarlar kaydedildi.</p></div>';
 	}
 
@@ -2277,6 +2284,15 @@ function veng_oh_settings_page() {
 								<input type="number" step="1" min="1" id="veng_oh_monthly_budget" name="veng_oh_monthly_budget" value="<?php echo esc_attr( veng_oh_monthly_budget() ); ?>" />
 							</div>
 							<p class="vo-hint" style="margin-top:22px;">Tahmini harcama bu rakama ulaşınca yeni haber üretimi ay sonuna kadar durur. Console'daki harcama sınırını da ayrıca koy.</p>
+						</div>
+						<div class="vo-row">
+							<div class="vo-field">
+								<label for="veng_oh_rewrite_model">Yazım modeli</label>
+								<select id="veng_oh_rewrite_model" name="veng_oh_rewrite_model">
+									<option value="haiku" <?php selected( get_option( 'veng_oh_rewrite_model', 'haiku' ), 'haiku' ); ?>>Haiku (ucuz, önerilen)</option>
+									<option value="sonnet" <?php selected( get_option( 'veng_oh_rewrite_model', 'haiku' ), 'sonnet' ); ?>>Sonnet (~3 kat pahalı, daha iyi yazım)</option>
+								</select>
+							</div>
 						</div>
 						<div class="vo-btns">
 							<button type="submit" name="veng_oh_save_settings" class="vo-btn pri">Ayarları kaydet</button>
